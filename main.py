@@ -5,8 +5,6 @@ import sys
 import re
 import time
 import argparse
-import threading
-import winsound
 import requests
 from datetime import datetime, timezone
 from dotenv import dotenv_values
@@ -14,7 +12,7 @@ from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeo
 
 # ─── Config ───────────────────────────────────────────────────────────────────
 
-ENV_PATH = os.path.join(os.path.dirname(__file__), '..', '.env')
+ENV_PATH = os.path.join(os.path.dirname(__file__), '.env')
 config = dotenv_values(ENV_PATH)
 
 EMAIL         = config.get('EMAIL')
@@ -22,8 +20,8 @@ PASSWORD      = config.get('PASSWORD')
 COUNTRY_CODE  = config.get('COUNTRY_CODE')
 SCHEDULE_ID   = config.get('SCHEDULE_ID')
 FACILITY_ID   = config.get('FACILITY_ID')
-REFRESH_DELAY = int(config.get('REFRESH_DELAY', 30))
-MAX_RETRIES   = int(config.get('MAX_RETRIES', 10))
+REFRESH_DELAY = int(config.get('REFRESH_DELAY') or 30)
+MAX_RETRIES   = int(config.get('MAX_RETRIES') or 10)
 MIN_DATE      = config.get('MIN_DATE')
 TARGET_DATE   = config.get('TARGET_DATE')
 TELEGRAM_TOKEN    = config.get('TELEGRAM_BOT_TOKEN')
@@ -36,42 +34,20 @@ APPT_URL  = f"{BASE_URL}/schedule/{SCHEDULE_ID}/appointment"
 # ─── Helpers ──────────────────────────────────────────────────────────────────
 
 def log(msg):
-    print(f"[{datetime.now(timezone.utc).isoformat()}Z] {msg}", flush=True)
+    print(f"[{datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}] {msg}", flush=True)
 
-def alarm(level='found'):
-    # Plays a looping beep alarm for 2 minutes in a background thread
-    # level: 'found' = urgent, 'booked' = victory, 'error' = warning
-    def _play():
-        try:
-            end_time = time.time() + 120  # 2 minutes
-            if level == 'booked':
-                while time.time() < end_time:
-                    for freq in [600, 800, 1000, 1200, 1000, 800]:
-                        winsound.Beep(freq, 250)
-            elif level == 'found':
-                while time.time() < end_time:
-                    winsound.Beep(1200, 300)
-                    winsound.Beep(800, 300)
-            elif level == 'error':
-                while time.time() < end_time:
-                    winsound.Beep(400, 500)
-                    winsound.Beep(600, 500)
-        except Exception:
-            pass
-    threading.Thread(target=_play, daemon=True).start()
-
-def send_telegram(message):
+def send_telegram(message, html=True):
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_IDS:
         return
     for chat_id in TELEGRAM_CHAT_IDS:
         try:
             requests.post(
                 f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
-                json={"chat_id": chat_id, "text": message, "parse_mode": "HTML"},
+                json={"chat_id": chat_id, "text": message, **({"parse_mode": "HTML"} if html else {})},
                 timeout=10
             )
-        except Exception as e:
-            log(f"Telegram error: {e}")
+        except Exception:
+            log("Telegram request failed")
 
 def parse_args():
     parser = argparse.ArgumentParser(description='US Visa Appointment Bot')
@@ -80,10 +56,6 @@ def parse_args():
     parser.add_argument('-m', '--min',     default=MIN_DATE,    help='Minimum acceptable date')
     parser.add_argument('--dry-run', action='store_true', help='Do not actually book')
     parser.add_argument('--headless', action='store_true', default=False, help='Run browser in headless mode')
-    parser.add_argument('--turbo', action='store_true', default=False,
-                        help='Turbo mode — poll every 3 seconds (use sparingly, may trigger rate limiting)')
-    parser.add_argument('--turbo-delay', type=int, default=3,
-                        help='Polling interval in turbo mode in seconds (default: 3, minimum: 1)')
     return parser.parse_args()
 
 def validate_config():
@@ -307,13 +279,6 @@ def main():
     dry_run      = args.dry_run
     headless     = args.headless
 
-    # Turbo mode overrides REFRESH_DELAY — clamp to minimum 1 second
-    if args.turbo:
-        poll_delay = max(1, args.turbo_delay)
-        log(f"⚡ Turbo mode — polling every {poll_delay}s (normal: {REFRESH_DELAY}s)")
-    else:
-        poll_delay = REFRESH_DELAY
-
     log(f"Starting | current: {current_date} | min: {min_date} | target: {target_date} | dry_run: {dry_run}")
     send_telegram(
         f"🟢 <b>Bot started</b>\nCurrent: {current_date}\n"
@@ -328,10 +293,14 @@ def main():
     while True:
         try:
             if session is None:
-                cookie, csrf = playwright_login(headless=headless)
+                try:
+                    cookie, csrf = playwright_login(headless=headless)
+                except Exception as e:
+                    log(str(e))
+                    send_telegram(f"🛑 Login failed — bot stopped\n{e}", html=False)
+                    sys.exit(1)
                 session = build_session(cookie, csrf)
                 last_refresh = time.time()
-                retries = 0
 
             # Proactively refresh session every 30 minutes via requests (no browser)
             elif time.time() - last_refresh > 1800:
@@ -352,35 +321,29 @@ def main():
                 if not good:
                     log(f"No dates in range (checked {len(dates)} total, earliest available: {dates[0]})")
                 else:
-                    earliest = good[0]
-                    log(f"📅 Found {len(good)} good date(s): {good} — using {earliest}")
-                    alarm('found')
-                    send_telegram(f"📅 <b>Earlier slot found</b>\nDate: {earliest}")
-
-                    time_slot = get_available_time(session, earliest)
-                    if not time_slot:
-                        # Retry times a few times — slot may have just appeared
-                        for _ in range(3):
-                            time.sleep(2)
-                            time_slot = get_available_time(session, earliest)
-                            if time_slot:
-                                break
-                    if not time_slot:
-                        log(f"No time slots for {earliest} after retries — slot may have vanished")
+                    log(f"📅 Found {len(good)} good date(s): {good}")
+                    slot = None
+                    for d in good:
+                        t = get_available_time(session, d)
+                        if t:
+                            slot = (d, t)
+                            break
+                        log(f"No time slots for {d}")
+                    if not slot:
+                        log("No time slots on any good date")
                     elif dry_run:
-                        log(f"[DRY RUN] Would book {earliest} at {time_slot}")
-                        alarm('found')
-                        send_telegram(f"✅ <b>[DRY RUN] Would book</b>\nDate: {earliest}\nTime: {time_slot}")
+                        log(f"[DRY RUN] Would book {slot[0]} at {slot[1]}")
+                        send_telegram(f"✅ <b>[DRY RUN] Would book</b>\nDate: {slot[0]}\nTime: {slot[1]}")
                         sys.exit(0)
                     else:
-                        log(f"Booking {earliest} at {time_slot}...")
-                        book(session, earliest, time_slot)
-                        log(f"✅ Booked {earliest} at {time_slot}")
-                        alarm('booked')
-                        send_telegram(f"✅ <b>Appointment booked</b>\nDate: {earliest}\nTime: {time_slot}")
+                        log(f"Booking {slot[0]} at {slot[1]}...")
+                        book(session, *slot)
+                        log(f"✅ Booked {slot[0]} at {slot[1]}")
+                        send_telegram(f"✅ <b>Appointment booked</b>\nDate: {slot[0]}\nTime: {slot[1]}")
                         sys.exit(0)
 
-            time.sleep(poll_delay)
+            retries = 0
+            time.sleep(REFRESH_DELAY)
 
         except KeyboardInterrupt:
             log("Stopped by user")
@@ -388,7 +351,7 @@ def main():
         except Exception as e:
             retries += 1
             log(f"Error (attempt {retries}/{MAX_RETRIES}): {e}")
-            send_telegram(f"⚠️ <b>Error</b>\n{e}\nRetry {retries}/{MAX_RETRIES}")
+            send_telegram(f"⚠️ Error\n{e}\nRetry {retries}/{MAX_RETRIES}", html=False)
 
             # Try lightweight refresh first before launching browser
             if session and refresh_session(session):
@@ -399,11 +362,10 @@ def main():
 
             if retries >= MAX_RETRIES:
                 log("Max retries reached. Exiting.")
-                alarm('error')
-                send_telegram("🛑 <b>Max retries hit — bot stopped</b>")
+                send_telegram("🛑 Max retries hit — bot stopped", html=False)
                 sys.exit(1)
 
-            wait = 60 if '401' in str(e) or 'expired' in str(e).lower() else poll_delay
+            wait = 60 if '401' in str(e) or 'expired' in str(e).lower() else REFRESH_DELAY
             log(f"Waiting {wait}s before retry...")
             time.sleep(wait)
 

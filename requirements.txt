@@ -1,5 +1,3 @@
-beautifulsoup4
-selenium
-undetected-chromedriver
-python-dotenv
+playwright
 requests
+python-dotenv
